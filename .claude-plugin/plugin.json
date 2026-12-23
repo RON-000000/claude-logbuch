@@ -1,6 +1,6 @@
 {
   "name": "logbuch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Eine Krabbe führt Tagebuch über deine Arbeit mit Claude: was in welchem Projekt fertig wurde und was noch offen ist, auf Knopfdruck als Überblick",
   "author": { "name": "RON-000000" },
   "license": "MIT",

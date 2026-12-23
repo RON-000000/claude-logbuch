@@ -17,8 +17,8 @@ function host(on: any, o: Opts = {}) {
   const files = new Map(Object.entries(o.files ?? {}))
   const versions = new Map<string, number>()
   const seen = new Map<string, string>()
-  const state = { session: A, root: '/w/shop', surfaces: o.surfaces ?? ['desktop'], isPaneOpen: false, haiku: o.haiku, tool: {} as object }
-  const log = { asked: [] as any[], toasts: [] as string[], copied: [] as any[], removed: [] as string[], opened: 0, ran: 0 }
+  const state = { session: A, root: '/w/shop', surfaces: o.surfaces ?? ['desktop'], isPaneOpen: false, haiku: o.haiku, tool: {} as object, canFill: true }
+  const log = { asked: [] as any[], toasts: [] as string[], copied: [] as any[], filled: [] as any[], rows: [] as string[], removed: [] as string[], opened: 0, ran: 0 }
   let count = 0
   const clock = mock.clock(on, { now: o.now ?? T0 })
   mock.store(on)
@@ -73,6 +73,8 @@ function host(on: any, o: Opts = {}) {
   on('ui.open', () => { log.opened += 1; state.isPaneOpen = o.isPlaced !== false; return { value: { isPlaced: o.isPlaced !== false } } })
   on('ui.panes', () => ({ value: state.isPaneOpen ? [{ id: 'logbuch', isPlaced: true, isShown: true }] : [] }))
   on('ui.copy', (_: any, e: any) => { log.copied.push(e); return { value: o.copied ?? { isCopied: true } } })
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text, origin: e.origin }))
+  on('prompt.fill', (_: any, e: any) => { log.filled.push({ text: e.text, mode: e.mode }); return { isFilled: state.canFill, text: e.text, cursor: 0 } })
   on('ui.render', ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine</Text> })
   return { files, state, log, clock }
 }
@@ -229,6 +231,14 @@ test('where the search for credentials fails no words are kept', async ($, on) =
   const h = host(on, { canRedact: false })
   await work($, h, 'Baue den Warenkorb für den Shop', BUILT)
   expect(entries(h)).toMatchObject([{ title: 'Ohne Titel', done: [], files: [], open: [] }])
+})
+test('a failed search for credentials ticks nothing off', async ($, on) => {
+  const o: Opts = {}
+  const h = host(on, o)
+  await work($, h, 'Baue den Warenkorb für den Shop', BUILT)
+  o.canRedact = false
+  await work($, h, 'weiter', 'Mehr ist da.\n\nNoch offen:\n- Versand klären')
+  expect(entries(h)[0].open.map((p: any) => p.isDone)).toEqual([false, false])
 })
 test('neither the whole prompt nor the whole answer is kept', async ($, on) => {
   const h = host(on)
@@ -431,4 +441,216 @@ test('an empty day and a missing pane still say something', async ($, on) => {
   expect(h.log.opened).toBe(2)
   await logbuch($)
   expect(await textOf($)).toContain('Heute steht noch nichts im Logbuch.')
+})
+
+// ---- turns the person did not ask for
+const edit = (file_path: string) => ({ tool: 'Edit', file_path, old_string: 'a', new_string: 'b' })
+const submit = ($: any, kind: string, text: string, more: object = {}) => $.prompt.submit({ text, wait: false, origin: { kind }, ...more })
+const PEER = 'Another Claude session sent a message:\n<message from="x">\nBitte die Schriften angleichen\n</message>'
+const ASKS = 'Der Warenkorb ist gebaut. Soll ich ihn veröffentlichen?'
+
+test('a message from another session is no task of the person, and answers no question', async ($, on) => {
+  const h = host(on, { now: EVENING })
+  await submit($, 'peer', PEER)
+  await work($, h, PEER, 'Die Schriften sind angeglichen.', [edit('/w/shop/font.css')])
+  expect(entries(h)).toMatchObject([{ title: 'Nachricht aus einer anderen Sitzung', isForeign: true }])
+  // It does not use up the evening either.
+  expect(h.files.has(`${DIR}/${DAY}.abend`)).toBe(false)
+  await submit($, 'composer', 'Baue den Warenkorb für den Shop')
+  await work($, h, 'Baue den Warenkorb für den Shop', ASKS)
+  expect(await textOf($, row())).toContain('Heute: 1 Sache erledigt, 1 offen')
+  await work($, h, PEER, 'Verstanden.', [])
+  expect(entries(h)[1].open.map((p: any) => p.text)).toEqual(['Soll ich ihn veröffentlichen?'])
+  // The person goes on with the own task, not with the one in between.
+  await work($, h, PEER, 'Nochmals angepasst.', [edit('/w/shop/font.css')])
+  await work($, h, 'ja', 'Veröffentlicht ist er.')
+  expect(entries(h).map(e => [e.title, e.done.length, e.open.length])).toEqual([['Nachricht aus einer anderen Sitzung', 2, 0], ['Baue den Warenkorb für den Shop', 2, 0]])
+  await logbuch($)
+  const shown = await textOf($)
+  for (const part of ['1 erledigt, 1 von selbst, 0 offen', '18:05, von selbst']) expect(shown).toContain(part)
+})
+test('a scheduled turn goes by its task, tagged or known by its origin only', async ($, on) => {
+  const h = host(on)
+  await work($, h, '<scheduled-task name="wetter-bericht" file="x">\nSchau nach dem Wetter\n</scheduled-task>', 'Es regnet heute.', [{ tool: 'Bash', command: 'python3 wetter.py' }])
+  await submit($, 'scheduled-trigger', 'Prüfe die Sicherung der Bilder')
+  await work($, h, 'Prüfe die Sicherung der Bilder', 'Alles gesichert.', [{ tool: 'Bash', command: 'python3 bilder.py' }])
+  // The origin belonged to that one turn.
+  await work($, h, 'Schreibe die Datenschutzseite ganz neu', 'Neu ist sie.', [edit('/w/shop/privacy.md')])
+  expect(entries(h).map(e => [e.title, e.isForeign])).toEqual([['wetter-bericht', true], ['Prüfe die Sicherung der Bilder', true], ['Schreibe die Datenschutzseite ganz neu', undefined]])
+})
+test('what is sent while a turn runs does not change whose turn that is', async ($, on) => {
+  const h = host(on)
+  await submit($, 'composer', 'Baue den Warenkorb für den Shop')
+  await $.turn.start({ turnId: 'm1', text: 'Baue den Warenkorb für den Shop' })
+  await submit($, 'peer', 'Bitte die Schriften angleichen', { turnId: 'm1' })
+  await $.tool.call({ tool_use_id: 'm1a', ...edit('/w/shop/cart.ts') } as never)
+  await $.turn.complete({ turnId: 'm1', answer: 'Gebaut ist er.', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  // Typed over the turn of another session it waits, and then counts as the person's.
+  await submit($, 'peer', 'Prüfe das Impressum im Fuss')
+  await $.turn.start({ turnId: 'm2', text: 'Prüfe das Impressum im Fuss' })
+  await submit($, 'composer', 'Zeichne ein Logo mit Anker', { turnId: 'm2' })
+  await $.turn.complete({ turnId: 'm2', answer: 'Es stimmt.', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await work($, h, 'Zeichne ein Logo mit Anker', 'Gezeichnet ist es.', [edit('/w/shop/logo.svg')])
+  expect(entries(h).map(e => [e.title, e.isForeign])).toEqual([['Baue den Warenkorb für den Shop', undefined], ['Zeichne ein Logo mit Anker', undefined]])
+})
+
+test('in a folder full of projects each entry finds its own', async ($, on) => {
+  const h = host(on, { files: { '/w/alles/shop/.git': '', '/w/alles/blog/package.json': '{}', '/w/alles/blog/.claude/worktrees/flink/.git': '' } })
+  h.state.root = '/w/alles'
+  await work($, h, 'Baue den Warenkorb für den Shop', 'Gebaut ist er.', [edit('/w/alles/shop/src/cart.ts')])
+  await work($, h, 'weiter', 'Geprüft ist er.', [{ tool: 'Bash', command: 'python3 check.py' }])
+  await work($, h, 'Schreibe einen Beitrag über Krabben', 'Der Beitrag steht.', [{ tool: 'Bash', command: 'cd blog && python3 neu.py' }])
+  await work($, h, 'Übersetze das Impressum ins Englische', 'Übersetzt ist es.', [edit('/w/alles/blog/.claude/worktrees/flink/imprint.md')])
+  await work($, h, 'Gleiche alle Fusszeilen einander an', 'Angeglichen sind sie.', [edit('/w/alles/shop/foot.ts'), edit('/w/alles/blog/foot.ts')])
+  await work($, h, 'Lade die neuen Schriften herunter', 'Geladen sind sie.', [{ tool: 'Bash', command: 'python3 fonts.py' }])
+  expect(entries(h).map(e => [e.project, e.done.length])).toEqual([['shop', 2], ['blog', 1], ['blog', 1], ['alles', 1], ['alles', 1]])
+  expect(entries(h)[0].files).toEqual(['src/cart.ts'])
+})
+
+test('passwords in plain sentences do not reach the disk', async ($, on) => {
+  const h = host(on)
+  await work($, h, 'Das Passwort für den Testserver ist Winter1999!, lade die Seite hoch', 'Hochgeladen ist sie.')
+  expect(entries(h)[0].title).toBe('Das Passwort für den Testserver ist [entfernt], lade die Seite hoch')
+})
+
+test('a new list takes the place of the old one, and nothing open clears it', async ($, on) => {
+  const h = host(on)
+  await work($, h, 'Baue den Warenkorb für den Shop', 'Gebaut ist er.\n\nNoch offen:\n- Tests schreiben\n- Versandkosten klären')
+  await work($, h, 'weiter', 'Die Tests sind da.\n\nNoch offen:\n- Versandkosten mit dem Lager klären')
+  const open = () => entries(h)[0].open.filter((p: any) => !p.isDone).map((p: any) => p.text)
+  expect(open()).toEqual(['Versandkosten mit dem Lager klären'])
+  // Ticked, not deleted: a wrong guess can be taken back.
+  expect(entries(h)[0].open.length).toBe(3)
+  await work($, h, 'ja', 'Klein ausgebessert.\n\nNächste Schritte:\n- Livegang planen')
+  expect(open()).toEqual(['Versandkosten mit dem Lager klären', 'Livegang planen'])
+  await work($, h, 'ok', 'Der Versand ist eingebaut. Es ist nichts mehr offen.')
+  expect(open()).toEqual([])
+  await work($, h, 'weiter', 'Neu geprüft.\n\nNoch offen:\n- Tests schreiben')
+  expect(open()).toEqual(['Tests schreiben'])
+})
+
+test('the evening row keeps up with the day', async ($, on) => {
+  const h = host(on, { now: EVENING })
+  await work($, h, 'Baue den Warenkorb für den Shop', 'Gebaut ist er.')
+  expect(await textOf($, row())).toContain('Heute: 1 Sache erledigt, nichts offen')
+  await work($, h, 'Zeichne ein Logo mit Anker', 'Gezeichnet ist es.\n\nNoch offen:\n- Favicon ableiten', [edit('/w/shop/logo.svg')])
+  expect(await textOf($, row())).toContain('Heute: 2 Sachen erledigt, 1 offen')
+  await press($, 'schliessen', row())
+  await work($, h, 'weiter', 'Noch mehr ist da.')
+  expect(await textOf($, row())).toBe('engine')
+})
+test('what another session did shows with the next turn', async ($, on) => {
+  const h = host(on, { now: EVENING })
+  await work($, h, 'Baue den Warenkorb für den Shop', 'Gebaut ist er.')
+  h.files.set(pageB, h.files.get(pageA)!)
+  await $.turn.start({ turnId: 'n1', text: 'Was kostet der Versand' })
+  await h.clock.settle()
+  expect(await textOf($, row())).toContain('Heute: 2 Sachen erledigt')
+})
+
+test('a question answered with a search agent or a look at a version is no task', async ($, on) => {
+  const h = host(on)
+  await work($, h, 'Wie läuft die Anmeldung im Shop ab', 'Über ein Formular.', [{ tool: 'Agent', prompt: 'suche', description: 'x', subagent_type: 'Explore' }])
+  await work($, h, 'Welche Version von Node ist hier drauf', 'Node 24.', [{ tool: 'Bash', command: 'node --version' }])
+  await work($, h, 'Ist der Pull Request schon durch', 'Ja.', [{ tool: 'Bash', command: 'gh pr view 12 --json state' }])
+  expect(h.files.size).toBe(0)
+})
+test('what an agent does after its turn goes under that turn, not under the next question', async ($, on) => {
+  const h = host(on)
+  const start = 'Baue den Warenkorb mit einem Agenten'
+  await $.turn.start({ turnId: 'g1', text: start })
+  await $.turn.start({ turnId: 'a1-1', text: 'los', agentId: 'a1' })
+  await $.turn.complete({ turnId: 'g1', answer: 'Der Agent läuft.', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await $.turn.start({ turnId: 'g2', text: 'Was heisst eigentlich Idempotenz auf Deutsch' })
+  await $.tool.call({ tool_use_id: 'bg', agentId: 'a1', ...edit('/w/shop/src/cart.ts') } as never)
+  await $.turn.complete({ turnId: 'g2', answer: 'Dass Wiederholen nichts ändert.', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await h.clock.settle()
+  expect(h.files.size).toBe(0)
+  await $.turn.complete({ turnId: 'a1-1', agentId: 'a1', answer: 'Report', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await h.clock.settle()
+  expect(entries(h)).toMatchObject([{ title: start, files: ['src/cart.ts'], done: [] }])
+  // The turn that tells of it adds how it ended.
+  await submit($, 'task-notification', '<task-notification>fertig</task-notification>')
+  await work($, h, '<task-notification>fertig</task-notification>', 'Der Warenkorb ist gebaut.\n\nNoch offen:\n- Tests schreiben', [])
+  expect(entries(h)).toMatchObject([{ title: start, done: ['Der Warenkorb ist gebaut.'], open: [{ text: 'Tests schreiben' }] }])
+  expect(entries(h)[0].isForeign).toBe(undefined)
+})
+
+test('«Weitermachen» puts a point into the input box, with its project where that is another', async ($, on) => {
+  const h = host(on)
+  await work($, h, 'Baue den Warenkorb für den Shop', BUILT)
+  await logbuch($)
+  const [first] = await keysOf($, 'weiter:')
+  await press($, first!)
+  h.state.root = '/w/blog'
+  await logbuch($, 'offen')
+  await press($, (await keysOf($, 'weiter:'))[0]!)
+  expect(h.log.filled).toEqual([{ text: 'Tests schreiben', mode: 'insert' }, { text: 'shop: Tests schreiben', mode: 'insert' }])
+  expect(h.log.toasts).toEqual([])
+  h.state.canFill = false
+  await press($, (await keysOf($, 'weiter:'))[0]!)
+  expect(h.log.toasts).toEqual(['Das Eingabefeld ist gerade nicht erreichbar.'])
+  // A point that is done offers nothing to go on with.
+  await press($, (await keysOf($, 'haken:'))[0]!)
+  expect((await keysOf($, 'weiter:')).length).toBe(1)
+})
+
+test('the row makes way for louder and higher ones, told by the trees as they are drawn', async ($, on) => {
+  const { log, clock, files, state } = host(on, { now: EVENING })
+  on('ui.render', { component: 'AbovePromptList' }, (_: any, e: any, next: any) => { log.rows = e.props.rows.map((r: any) => r.plugin); return next(e) })
+  await work($, { log, clock, files, state }, 'Baue den Warenkorb für den Shop', BUILT)
+  const drawn = async (what: object) => {
+    const ui = await $.ui.mount({ ...what, surface: 'desktop' } as never) as any
+    const tree = await ui.drawn()
+    await ui.unmount()
+    return tree
+  }
+  const own = { plugin: 'logbuch', tree: await drawn(row()) }
+  expect(JSON.stringify(own.tree)).toContain('Heute: 1 Sache')
+  const say = (plugin: string, key?: string) => ({ plugin, tree: { type: 'Box', ...(key ? { key } : {}), props: {}, children: [{ type: 'Text', props: {}, children: [plugin] }] } })
+  const left = async (...rows: object[]) => {
+    await drawn({ ...row(), component: 'AbovePromptList', props: { ...row().props, rows } })
+    return log.rows
+  }
+  expect(await left(own)).toEqual(['logbuch'])
+  expect(await left(own, say('krabbenkasse'))).toEqual(['logbuch', 'krabbenkasse'])
+  expect(await left(own, say('krabbenkasse', 'laut'))).toEqual(['krabbenkasse'])
+  expect(await left(say('eselsohr'), own)).toEqual(['eselsohr'])
+  expect(await left(own, say('rettungsring'))).toEqual(['rettungsring'])
+  // Nothing is lost: once the others are gone it stands there again.
+  expect(await left(own)).toEqual(['logbuch'])
+})
+
+// ---- found in review
+const NEXT = `${DIR}/2026-12-24_${A}.json`
+test('after midnight a foreign turn and an own one each keep to their own task', async ($, on) => {
+  const h = host(on, { now: Date.UTC(2026, 11, 23, 22, 50), files: { '/w/alles/shop/.git': '' } })
+  h.state.root = '/w/alles'
+  await work($, h, 'Baue den Warenkorb für den Shop', ASKS, [edit('/w/alles/shop/a.ts')])
+  await work($, h, PEER, 'Angeglichen ist es.', [edit('/w/alles/shop/font.css')])
+  await h.clock.advance(15 * MIN)
+  await work($, h, PEER, 'Nochmals angeglichen.', [edit('/w/alles/shop/font.css')])
+  await work($, h, 'ja', 'Weiter ist es.', [{ tool: 'Bash', command: 'python3 x.py' }])
+  // The question of yesterday is answered, although the other session wrote first today.
+  expect(entries(h)[0].open).toEqual([])
+  expect(entries(h, NEXT).map(e => [e.title, e.project, e.isForeign])).toEqual([['Nachricht aus einer anderen Sitzung', 'shop', true], ['Baue den Warenkorb für den Shop', 'shop', undefined]])
+})
+test('late work of an agent is no answer to the question of another task', async ($, on) => {
+  const h = host(on)
+  await $.turn.start({ turnId: 'q1', text: 'Baue den Warenkorb mit einem Agenten' })
+  await $.turn.start({ turnId: 'a2-1', text: 'los', agentId: 'a2' })
+  await $.turn.complete({ turnId: 'q1', answer: 'Der Agent läuft.', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await work($, h, 'Zeichne ein Logo mit Anker', 'Gezeichnet ist es. Soll ich es blau machen?', [edit('/w/shop/logo.svg')])
+  await $.tool.call({ tool_use_id: 'late', agentId: 'a2', ...edit('/w/shop/src/cart.ts') } as never)
+  await $.turn.complete({ turnId: 'a2-1', agentId: 'a2', answer: 'Report', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await h.clock.settle()
+  expect(entries(h).map(e => [e.title, e.files])).toEqual([['Zeichne ein Logo mit Anker', ['logo.svg']], ['Baue den Warenkorb mit einem Agenten', ['src/cart.ts']]])
+})
+test('that nothing is open counts without a change too, but only for the same task', async ($, on) => {
+  const h = host(on)
+  await work($, h, 'Baue den Warenkorb für den Shop', BUILT)
+  await work($, h, 'Welche Schriften nutzt eigentlich das Impressum', 'Zwei. Es ist nichts mehr offen.', [])
+  expect(entries(h)[0].open.map((p: any) => p.isDone)).toEqual([false, false])
+  await work($, h, 'ok, und sonst?', 'Es ist nichts mehr offen.', [])
+  expect(entries(h)[0]).toMatchObject({ done: ['Der Warenkorb ist gebaut.'], open: [{ isDone: true }, { isDone: true }] })
 })

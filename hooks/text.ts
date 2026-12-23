@@ -12,6 +12,29 @@ const SECRETS = [
   /(?<![\p{L}\d])(?:passwor[td]|passphrase|token|api[-_ ]?key|secret|geheimnis|pin|kennwort|zugangscode|schlüssel)\s*(?:ist|lautet|is|heisst|heißt|=|:)\s*["'«„`]?(?=\S*[\d!$%&*#@+])\S{4,}/giu,
   /(?<![\p{L}\d])[\w-]*(?:passwor[td]|passphrase|token|api[-_]?key|secret|kennwort)\s*[=:]\s*["'«„`]?\S{6,}/giu,
 ]
+// Passwords told in a sentence: «das Passwort für den Server ist …», «Kennwort vom Router: …», «Login mit admin / …».
+// Eselsohr tells them by the same patterns.
+const KEY = '(?:passwor[td]|passphrase|kennwort|zugangscode|(?<![\\p{L}\\d])(?:pw|pwd|token(?!\\s+(?:limit|budget))|api[-_ ]?key|secret|geheimnis|schlüssel))(?![\\p{L}\\d])'
+/** Up to five words between the key word and its value, a host or an address among them; a full stop at a word's end ends the sentence. */
+const BETWEEN = '(?:[\\s,]+(?:https?://)?[^\\s:=,;!?]{0,60}[^\\s:=,;!?.]){0,5}?'
+const FILL = '(?:jetzt|neu|nun|heute|ab|immer|noch|weiterhin|aktuell|momentan|derzeit|also|einfach|now)(?![\\p{L}\\d])'
+const MARK = '["\'«„“»`*_]*'
+/** Four characters or more with a digit, or with a sign inside: a mark at the end of a sentence is none. */
+const VALUE = '(?!\\/\\/)(?=\\S*\\d|\\S*[!$%&#@+?][\\p{L}\\d])\\S{4,}'
+const LOGIN = '(?<![\\p{L}\\d])(?:login|log(?:ge?)?|einlogg\\p{L}*|anmeld\\p{L}*|melde|sign|zugang|zugangsdaten|credentials)(?![\\p{L}\\d])'
+/** What stands before the value is kept, so the line still says what it was about. */
+const told = (before: string, value: string) => new RegExp(`(${before})(${value})`, 'giu')
+const TOLD = [
+  // The name of a variable, such as STRIPE_KEY_2, is no value.
+  told(`${KEY}${BETWEEN}[\\s,]*(?:(?<=\\s)(?:ist|is|heisst|heißt|lautet)(?:\\s+${FILL}){0,3}\\s*[:=]?|[:=])\\s*${MARK}`, `(?![A-Z\\d]+(?:_[A-Z\\d]+)+(?![\\p{L}\\d]))${VALUE}`),
+  told(`${KEY}${BETWEEN}[\\s,]+lautet(?:\\s+${FILL}){0,3}\\s*[:=]?\\s*${MARK}`, `(?!(?:${FILL}|anders|gleich|nicht|niemals|wie|folgendermassen)(?![\\p{L}\\d]))[^\\s:]{4,}`),
+  // «Nutze das Passwort Katze99!x»: nothing in between, so only what mixes letters, digits and signs.
+  told(`(?:passwor[td]|passphrase|kennwort|(?<![\\p{L}\\d])pwd?)(?:\\s*[→–]|\\s+-)?\\s+(?:${FILL}\\s+){0,3}${MARK}`, '(?=\\S*\\p{L})(?=\\S*\\d)(?=\\S*[!$%&#@+?*])\\S{6,}'),
+  /((?<![\p{L}\d])(?:PIN|(?:[Dd]ie|[Mm]eine|[Dd]eine) Pin)(?:\s+[\p{L}\d-]+){0,5}?\s*(?:\s(?:ist|lautet|is)\s*:?|:)\s*)(\d{4,})/gu,
+  // User and password with a slash between, only where the sentence speaks of a login.
+  told(`${LOGIN}${BETWEEN}(?:\\s*:)?\\s*[^\\s/]+\\s+/\\s+${MARK}`, VALUE),
+  told(`${LOGIN}(?:${BETWEEN}\\s+(?:mit|with|als|as)|\\s*:)\\s*[^\\s/]+/(?=[^\\s/]+(?:\\s|$))${MARK}`, VALUE),
+]
 
 /** Long runs of mixed letters and digits are keys far more often than words. */
 function isKeyLike(word: string): boolean {
@@ -21,9 +44,14 @@ function isKeyLike(word: string): boolean {
   return word.length >= 32 && /[a-z]/.test(word) && /[A-Z]/.test(word) && word.split('/').length <= 4 && !word.startsWith('/')
 }
 
+/** A line without the passwords it tells. The marks after a value stay with the sentence, and a number of tokens is no secret. */
+const tellsNothing = (line: string) => TOLD.reduce((t, re) => t.replace(re, (all, before: string, value: string) => (/^token/i.test(before) && /^[\d.,'’]+k?[^\p{L}\d]*$/iu.test(value)) ? all : `${before}${GONE}${/[,.;:)»”"'*_`]*$/.exec(value)?.[0] ?? ''}`), line)
+
 export function scrub(text: string): string {
   let t = text
   for (const re of SECRETS) t = t.replace(re, GONE)
+  // Line by line: a sentence does not go on in the next one.
+  t = t.split('\n').map(tellsNothing).join('\n')
   return t.replace(/[A-Za-z0-9_+=./-]{20,}/g, word => (isKeyLike(word) ? GONE : word))
 }
 
