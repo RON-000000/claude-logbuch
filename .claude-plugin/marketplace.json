@@ -1,0 +1,8 @@
+{
+  "name": "claude-logbuch",
+  "description": "Logbuch: hält fest, was du mit Claude erledigt hast und was offen ist",
+  "owner": { "name": "RON-000000" },
+  "plugins": [
+    { "name": "logbuch", "source": "./", "description": "Eine Krabbe schreibt auf, was in deinen Projekten erledigt wurde und was offen ist" }
+  ]
+}
